@@ -142,6 +142,6 @@ const queryDocPage = 'x-tos-doc-page';
 const algorithm = 'TOS4-HMAC-SHA256';
 const serviceTag = 'tos';
 const requestTag = 'request';
-const unsignedPayload = 'UNSIGNED_PAYLOAD';
+const unsignedPayload = 'UNSIGNED-PAYLOAD';
 const emptyHashPayload =
     'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';

@@ -16,7 +16,7 @@ class _Signer {
 
     var canonicalAndSignedHeaders = calcCanonicalHeaders(req);
     var canonicalRequest = calcCanonicalRequest(
-        req, canonicalAndSignedHeaders[0], canonicalAndSignedHeaders[1], false);
+        req, canonicalAndSignedHeaders[0], canonicalAndSignedHeaders[1]);
     if (isAnonymous) {
       return;
     }
@@ -71,7 +71,7 @@ class _Signer {
   }
 
   String calcCanonicalRequest(_HttpRequest req, String canonicalHeaders,
-      String signedHeaders, bool isQuery) {
+      String signedHeaders) {
     var canonicalRequest = transHttpMethod(req.method);
     canonicalRequest += '\n';
     canonicalRequest += '/';
@@ -102,11 +102,7 @@ class _Signer {
     canonicalRequest += '\n';
     canonicalRequest += signedHeaders;
     canonicalRequest += '\n';
-    if (isQuery) {
-      canonicalRequest += unsignedPayload;
-    } else {
-      canonicalRequest += emptyHashPayload;
-    }
+    canonicalRequest += req.header[headerContentSha256] ?? unsignedPayload;
     return canonicalRequest;
   }
 
