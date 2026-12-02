@@ -13,6 +13,13 @@
 
 include: package:lints/recommended.yaml
 
+analyzer:
+  exclude:
+    # Preserved upstream live examples. The local regression suite is analyzed.
+    - test/bucket_test.dart
+    - test/multipart_test.dart
+    - test/object_test.dart
+
 # Uncomment the following section to specify additional rules.
 
 # linter:

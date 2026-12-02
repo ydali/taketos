@@ -122,7 +122,7 @@ class CopyObjectOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
     var etag = result['ETag'];
     if (etag == null || etag.toString().isEmpty) {
       TosServerException ex =
@@ -243,7 +243,7 @@ class DeleteMultiObjectsOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
 
     List<dynamic> deleted = result['Deleted'] ?? [];
     if (deleted.isNotEmpty) {
@@ -316,7 +316,7 @@ class GetObjectAclOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
     owner.id = result['Owner']?['ID'] ?? '';
     bucketOwnerEntrusted = result['BucketOwnerEntrusted'] ?? false;
     isDefault = result['IsDefault'] ?? false;
@@ -616,7 +616,7 @@ class ListObjectsOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
 
     name = result['Name'] ?? '';
     prefix = result['Prefix'] ?? '';
@@ -683,7 +683,7 @@ class ListObjectsType2Output with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
 
     name = result['Name'] ?? '';
     prefix = result['Prefix'] ?? '';
@@ -751,7 +751,7 @@ class ListObjectVersionsOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
 
     name = result['Name'] ?? '';
     prefix = result['Prefix'] ?? '';
@@ -777,7 +777,7 @@ class ListObjectVersionsOutput with RequestInfo, _OutputParser {
       obj.owner.id = item['Owner']?['ID'] ?? '';
       obj.storageClass = parseStorageClassType(item['StorageClass'] ?? '');
       obj.hashCrc64ecma = item['HashCrc64ecma'] ?? '';
-      List<Map<String, String>> userMeta = item['UserMeta'] ?? [];
+    final userMeta = item['UserMeta'] as List<dynamic>? ?? const [];
       for (var um in userMeta) {
         obj.meta[um['Key'] ?? ''] = um['Value'] ?? '';
       }
@@ -1010,6 +1010,8 @@ class PutObjectBasicInput
   var meta = <String, String>{};
   int trafficLimit = 0;
   String ifMatch = '';
+  String matchETag = '';
+  String ifNoneMatch = '';
   bool forbidOverwrite = false;
   String tagging = '';
   int objectExpires = -1;
@@ -1037,6 +1039,8 @@ class PutObjectBasicInput
       req.header[headerForbidOverwrite] = forbidOverwrite.toString();
     }
     _mapInsert(req.header, headerXIfMatch, ifMatch);
+    _mapInsert(req.header, headerIfMatch, matchETag);
+    _mapInsert(req.header, headerIfNoneMatch, ifNoneMatch);
     _mapInsert(req.header, headerTagging, tagging);
     if (objectExpires >= 0) {
       req.header[headerObjectExpires] = objectExpires.toString();
@@ -1082,7 +1086,7 @@ class PutObjectOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     if (req.header.containsKey(headerCallback)) {
-      var rawResult = await response.transform(utf8.decoder).join();
+      var rawResult = await req.readText(response);
       if (response.statusCode == 203) {
         Map<String, dynamic> result = jsonDecode(rawResult);
         TosServerException newEx = TosServerException.withKey(

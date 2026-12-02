@@ -12,30 +12,44 @@ class _TosClientImpl extends TosClient {
       T input, K output) async {
     _ConfigHolder ch = configHolder;
     checkBucketAndKey(input, ch);
+    final options = input.options;
+    final cancellation = options?.cancellation;
+    final maxRetries = options?.retry == false ? 0 : ch.maxRetryCount;
     int retryCount = 0;
     while (true) {
+      cancellation?.throwIfCancelled();
       String operation = '';
       String requestUrl = '';
       int retryAfter = 0;
       HttpClientResponse response;
       try {
         _HttpRequest req = trans(input);
+        final requestTimeout =
+            options?.timeout ?? Duration(milliseconds: ch.requestTimeout);
+        req.responseOptions = TosRequestOptions(
+          cancellation: cancellation,
+          readIdleTimeout: options?.readIdleTimeout ?? requestTimeout,
+        );
         operation = req.operation;
         autoRecognizeContentType(req, ch);
         signer.signHeader(req, credentialsProvider, ch);
         requestUrl = req.getRequestUrl(ch);
         response = await doRequestByClientOnce(
-            req, Uri.parse(requestUrl), retryCount, ch);
+            req, Uri.parse(requestUrl), retryCount, ch, options);
         if (response.statusCode < 300) {
           var meta = checkResponse(response, output as RequestInfo);
           await parse(output, req, response, meta);
+          if (output is GetObjectOutput && output.content != null &&
+              options != null) {
+            output.content = options._download(output.content!);
+          }
           return;
         }
 
         if ((response.statusCode < 500 &&
                 response.statusCode != 429 &&
                 response.statusCode != 408) ||
-            retryCount >= ch.maxRetryCount ||
+            retryCount >= maxRetries ||
             !serverExceptionRetryable(operation)) {
           if (req.method == HttpMethod.httpMethodHead) {
             TosServerException newEx =
@@ -44,7 +58,7 @@ class _TosClientImpl extends TosClient {
             checkResponse(response, newEx);
             throw newEx;
           }
-          String rawResult = await response.transform(utf8.decoder).join();
+          String rawResult = await req.readText(response);
           if (rawResult.isEmpty) {
             TosServerException newEx =
                 TosServerException('', response.headers.value(headerEc) ?? '');
@@ -52,10 +66,17 @@ class _TosClientImpl extends TosClient {
             checkResponse(response, newEx);
             throw newEx;
           }
-          Map<String, dynamic> result = jsonDecode(rawResult);
+          Map<String, dynamic> result = {};
+          try {
+            final decoded = jsonDecode(rawResult);
+            if (decoded is Map<String, dynamic>) result = decoded;
+          } on FormatException {
+            // Proxies can return HTML. Preserve status and request ID.
+          }
           TosServerException newEx = TosServerException.withKey(
               result['Key'] ?? '', result['Code'] ?? '', result['EC'] ?? '');
-          newEx.message = result['Message'] ?? '';
+          newEx.message = result['Message'] ??
+              'unexpected status code: ${response.statusCode}';
           newEx.hostId = result['HostId'] ?? '';
           newEx.resource = result['Resource'] ?? '';
           checkResponse(response, newEx);
@@ -65,13 +86,21 @@ class _TosClientImpl extends TosClient {
         if (response.statusCode == 503 || response.statusCode == 429) {
           retryAfter = getRetryAfter(response);
         }
+        try {
+          await TosRequestOptions(
+            cancellation: cancellation,
+            readIdleTimeout: const Duration(seconds: 5),
+          )._download(response).drain<void>();
+        } on TimeoutException {
+          // The stalled response stream was cancelled before retrying.
+        }
       } catch (ex) {
         if (ex is TosException) {
           ex.requestUrl = requestUrl;
           rethrow;
         }
 
-        if (retryCount >= ch.maxRetryCount ||
+        if (retryCount >= maxRetries ||
             !ioExceptionRetryable(operation)) {
           TosClientException newEx;
           if (ex is Error) {
@@ -84,7 +113,8 @@ class _TosClientImpl extends TosClient {
         }
       }
       retryCount++;
-      await sleepForRetry(retryCount, retryAfter);
+      final delay = sleepForRetry(retryCount, retryAfter);
+      await (cancellation?._guard(delay) ?? delay);
     }
   }
 
@@ -100,6 +130,8 @@ class _TosClientImpl extends TosClient {
       HttpClientResponse response, Map<String, String> meta) async {
     try {
       await output._parse(req, response, meta);
+    } on TosException {
+      rethrow;
     } catch (ex) {
       throw TosClientException(ex);
     }
@@ -109,6 +141,11 @@ class _TosClientImpl extends TosClient {
     if (input is _BucketAndKeyInput) {
       if (input.key.isEmpty) {
         throw TosClientException.withMessage('invalid object name');
+      }
+      if (input.key.split('/').any((part) => part == '.' || part == '..')) {
+        throw TosClientException.withMessage(
+          'object key contains a dot path segment that cannot be sent safely',
+        );
       }
       checkBucket(input.bucket, ch);
     } else if (input is _BucketInput) {
@@ -168,14 +205,16 @@ class _TosClientImpl extends TosClient {
     if (retryAfter != null && retryAfter.isNotEmpty) {
       try {
         return int.parse(retryAfter);
-      } catch (ex) {}
+      } on FormatException {
+        // A date-form Retry-After falls back to exponential delay.
+      }
     }
 
     return 0;
   }
 
   bool serverExceptionRetryable(String operation) {
-    return !_streamUploadOperations.containsKey(operation);
+    return ioExceptionRetryable(operation);
   }
 
   bool ioExceptionRetryable(String operation) {
@@ -198,59 +237,70 @@ class _TosClientImpl extends TosClient {
   }
 
   Future<HttpClientResponse> doRequestByClientOnce(_HttpRequest req,
-      Uri requestUrl, int retryCount, _ConfigHolder ch) async {
-    HttpClientRequest request;
-    switch (req.method) {
-      case HttpMethod.httpMethodGet:
-        request = await client.getUrl(requestUrl);
-        break;
-      case HttpMethod.httpMethodHead:
-        request = await client.headUrl(requestUrl);
-        break;
-      case HttpMethod.httpMethodPut:
-        request = await client.putUrl(requestUrl);
-        break;
-      case HttpMethod.httpMethodPost:
-        request = await client.postUrl(requestUrl);
-        break;
-      case HttpMethod.httpMethodDelete:
-        request = await client.deleteUrl(requestUrl);
-        break;
+      Uri requestUrl, int retryCount, _ConfigHolder ch,
+      TosRequestOptions? options) async {
+    HttpClientRequest? activeRequest;
+    Object? abandoned;
+    void abort(Object error) {
+      abandoned = error;
+      activeRequest?.abort(error);
     }
-    request.followRedirects = false;
-    var contentLength = -1;
-    for (var entry in req.header.entries) {
-      if (entry.key.toLowerCase() == headerContentLengthLower) {
-        contentLength = int.parse(entry.value);
+    Future<HttpClientResponse> transfer() async {
+      final request =
+          await client.openUrl(transHttpMethod(req.method), requestUrl);
+      activeRequest = request;
+      // Aborting during addStream can also complete done with an error.
+      unawaited(request.done
+          .then<void>((_) {}, onError: (Object _, StackTrace _) {}));
+      if (abandoned != null) {
+        request.abort(abandoned);
+        throw abandoned!;
       }
-      request.headers.add(entry.key, entry.value);
-    }
-
-    if (retryCount > 0) {
-      request.headers.add(
-          headerSdkRetryCount, 'attempt=$retryCount; max=${ch.maxRetryCount}');
-    }
-
-    var requestTimeout = Duration(milliseconds: ch.requestTimeout);
-    if (req.body != null) {
-      request.headers.chunkedTransferEncoding = contentLength == -1;
-      var future = request.addStream(req.body!);
-      if (ch.requestTimeout > 0) {
-        future.timeout(requestTimeout);
+      request.followRedirects = false;
+      var contentLength = -1;
+      for (final entry in req.header.entries) {
+        if (entry.key.toLowerCase() == headerContentLengthLower) {
+          contentLength = int.parse(entry.value);
+        }
+        request.headers.add(entry.key, entry.value);
       }
-      var start = DateTime.now();
-      await future;
-      requestTimeout -= DateTime.now().difference(start);
-    } else if (contentLength == -1) {
-      request.headers.add(headerContentLength, 0);
-      request.headers.chunkedTransferEncoding = false;
-    }
 
-    var future = request.close();
-    if (ch.requestTimeout > 0) {
-      future.timeout(requestTimeout);
+      if (retryCount > 0) {
+        request.headers.add(
+            headerSdkRetryCount, 'attempt=$retryCount; max=${ch.maxRetryCount}');
+      }
+
+      final body = req.body;
+      if (body != null) {
+        request.headers.chunkedTransferEncoding = contentLength == -1;
+        await request.addStream(options?._upload(body, contentLength) ?? body);
+      } else if (contentLength == -1) {
+        request.headers.add(headerContentLength, 0);
+        request.headers.chunkedTransferEncoding = false;
+      }
+
+      return request.close();
     }
-    return future;
+    final cancellation = options?.cancellation;
+    cancellation?.throwIfCancelled();
+    final unregister = cancellation?._listen(() => abort(TosCancelled()));
+    try {
+      var future = transfer();
+      final timeout = options?.timeout ?? Duration(milliseconds: ch.requestTimeout);
+      if (timeout > Duration.zero) {
+        future = future.timeout(timeout, onTimeout: () {
+          final error = TimeoutException('TOS request timed out', timeout);
+          abort(error);
+          throw error;
+        });
+      }
+      return await (cancellation?._guard(future) ?? future);
+    } catch (error) {
+      abort(error);
+      rethrow;
+    } finally {
+      unregister?.call();
+    }
   }
 
   void autoRecognizeContentType(_HttpRequest req, _ConfigHolder ch) {
@@ -385,19 +435,24 @@ class _TosClientImpl extends TosClient {
 
     ListObjectsType2Input tempInput =
         ListObjectsType2Input(input.bucket, input.prefix, input.maxKeys);
+    tempInput.options = input.options;
     tempInput.continuationToken = input.continuationToken;
     tempInput.startAfter = input.startAfter;
     tempInput.fetchMeta = input.fetchMeta;
     tempInput.delimiter = input.delimiter;
     tempInput.encodingType = input.encodingType;
-    if (tempInput.maxKeys <= 0) {
-      tempInput.maxKeys = defaultMaxKeys;
-    }
+    final limit = input.maxKeys > 0 ? input.maxKeys : defaultMaxKeys;
+    var remaining = limit;
 
     ListObjectsType2Output? output;
     while (true) {
+      tempInput.maxKeys = math.min(remaining, defaultMaxKeys);
       ListObjectsType2Output tempOutput = ListObjectsType2Output();
       await doRequest(tempInput, tempOutput);
+      final pageCount = tempOutput.keyCount >= 0
+          ? tempOutput.keyCount
+          : tempOutput.contents.length + tempOutput.commonPrefixes.length;
+      tempOutput.keyCount = pageCount;
       if (output == null) {
         output = tempOutput;
       } else {
@@ -408,15 +463,15 @@ class _TosClientImpl extends TosClient {
         output.commonPrefixes.addAll(tempOutput.commonPrefixes);
       }
 
-      if (!output.isTruncated ||
-          (output.contents.length + output.commonPrefixes.length) >=
-              tempInput.maxKeys ||
-          output.keyCount >= tempInput.maxKeys) {
-        break;
-      }
+      remaining -= pageCount;
+      if (!output.isTruncated || remaining <= 0) break;
 
+      if (tempOutput.nextContinuationToken.isEmpty ||
+          tempOutput.nextContinuationToken == tempInput.continuationToken) {
+        throw TosClientException.withMessage('invalid object listing continuation token');
+      }
       tempInput.continuationToken = tempOutput.nextContinuationToken;
-      tempInput.maxKeys = tempInput.maxKeys - tempOutput.keyCount;
+      tempInput.startAfter = '';
     }
 
     return output;
@@ -554,6 +609,10 @@ class _HttpRequest {
   var header = <String, String>{};
   var query = <String, String>{};
   Stream<List<int>>? body;
+  late TosRequestOptions responseOptions;
+
+  Future<String> readText(HttpClientResponse response) =>
+      utf8.decoder.bind(responseOptions._download(response)).join();
 
   _HttpRequest();
 
@@ -566,8 +625,8 @@ class _HttpRequest {
   }
 
   String getRequestUrl(_ConfigHolder configHolder) {
-    var requestUrl = configHolder.getEndpoint(
-        configHolder.isCustomDomain ? '' : bucket, key);
+    var requestUrl = configHolder.getEndpointWithDomain(
+        configHolder.isCustomDomain ? '' : bucket, key, '', '', true);
     if (query.isNotEmpty) {
       requestUrl += '?';
       var idx = 0;
@@ -584,6 +643,8 @@ class _HttpRequest {
 }
 
 mixin _InputTranslator {
+  TosRequestOptions? options;
+
   _HttpRequest _trans();
 }
 

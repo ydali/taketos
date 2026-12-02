@@ -2,7 +2,7 @@ part of 'tos.dart';
 
 class _ConfigHolder {
   String userAgent =
-      've-tos-dart-sdk/$sdkVersion (${Platform.operatingSystem}/${Platform.operatingSystemVersion};${Platform.version})';
+      've-tos-dart-sdk/$sdkVersion (${Platform.operatingSystem})';
   String? region;
   int maxRetryCount = defaultMaxRetryCount;
   int requestTimeout = defaultRequestTimeout;
@@ -65,7 +65,7 @@ class _ConfigHolder {
     if (uri.host.isEmpty) {
       throw TosClientException.withMessage('invalid endpoint');
     }
-    domain = '${uri.host}:${uri.port}';
+    domain = uri.hasPort ? '${uri.host}:${uri.port}' : uri.host;
     return [domain, schema];
   }
 

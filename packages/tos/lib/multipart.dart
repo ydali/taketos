@@ -80,7 +80,7 @@ class CreateMultipartUploadOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
     bucket = result['Bucket'] ?? '';
     key = result['Key'] ?? '';
     uploadId = result['UploadId'] ?? '';
@@ -225,6 +225,8 @@ class CompleteMultipartUploadInput
   String uploadId;
   bool completeAll = false;
   bool forbidOverwrite = false;
+  String ifMatch = '';
+  String ifNoneMatch = '';
   var parts = <UploadedPart>[];
 
   CompleteMultipartUploadInput(
@@ -276,6 +278,8 @@ class CompleteMultipartUploadInput
     }
 
     _setCallbackHeader(this, req.header);
+    _mapInsert(req.header, headerIfMatch, ifMatch);
+    _mapInsert(req.header, headerIfNoneMatch, ifNoneMatch);
     if (forbidOverwrite) {
       req.header[headerForbidOverwrite] = forbidOverwrite.toString();
     }
@@ -308,7 +312,7 @@ class CompleteMultipartUploadOutput with RequestInfo, _OutputParser {
   @override
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
-    var rawResult = await response.transform(utf8.decoder).join();
+    var rawResult = await req.readText(response);
     if (req.header.containsKey(headerCallback)) {
       if (response.statusCode == 203) {
         Map<String, dynamic> result = jsonDecode(rawResult);
@@ -454,7 +458,7 @@ class UploadPartCopyOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
     var etag = result['ETag'];
     if (etag == null || etag.toString().isEmpty) {
       TosServerException ex =
@@ -529,7 +533,7 @@ class ListMultipartUploadsOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
     bucket = result['Bucket'] ?? '';
     prefix = result['Prefix'] ?? '';
     keyMarker = result['KeyMarker'] ?? '';
@@ -619,14 +623,14 @@ class ListPartsOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
     bucket = result['Bucket'] ?? '';
     key = result['Key'] ?? '';
     uploadId = result['UploadId'] ?? '';
     partNumberMarker = result['PartNumberMarker'] ?? -1;
     maxParts = result['MaxParts'] ?? -1;
     isTruncated = result['IsTruncated'] ?? false;
-    partNumberMarker = result['NextPartNumberMarker'] ?? -1;
+    nextPartNumberMarker = result['NextPartNumberMarker'] ?? -1;
     storageClass = parseStorageClassType(result['StorageClass'] ?? '');
     owner.id = result['Owner']?['ID'] ?? '';
 

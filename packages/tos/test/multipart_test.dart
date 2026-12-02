@@ -9,6 +9,7 @@ import 'package:tos/tos.dart';
 import 'bucket_test.dart';
 
 void main() {
+  if (Platform.environment['TAKETOS_RUN_UPSTREAM_TESTS'] != '1') return;
   test('multipartUpload', () async {
     Map<String, String> envVars = Platform.environment;
     TosClient client = TosClientBuilder()

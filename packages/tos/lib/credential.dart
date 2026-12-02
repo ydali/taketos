@@ -13,7 +13,7 @@ abstract class _Credentials {
 }
 
 class _StaticCredentialsProvider extends _CredentialsProvider {
-  _CommonCredentials _credentials;
+  final _CommonCredentials _credentials;
 
   _StaticCredentialsProvider(this._credentials);
 
@@ -24,9 +24,9 @@ class _StaticCredentialsProvider extends _CredentialsProvider {
 }
 
 class _CommonCredentials extends _Credentials {
-  String _ak;
-  String _sk;
-  String _securityToken;
+  final String _ak;
+  final String _sk;
+  final String _securityToken;
 
   _CommonCredentials(this._ak, this._sk, [this._securityToken = '']);
 

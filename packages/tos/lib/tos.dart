@@ -1,5 +1,6 @@
-library tos;
+library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io'
     show
@@ -26,6 +27,7 @@ part 'config.dart';
 part 'credential.dart';
 part 'multipart.dart';
 part 'object.dart';
+part 'request_options.dart';
 part 'tos_impl.dart';
 part 'util.dart';
 

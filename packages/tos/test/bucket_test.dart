@@ -7,6 +7,7 @@ import 'package:tos/exception.dart';
 import 'package:tos/tos.dart';
 
 void main() {
+  if (Platform.environment['TAKETOS_RUN_UPSTREAM_TESTS'] != '1') return;
   test('bucketCrud', () async {
     Map<String, String> envVars = Platform.environment;
     TosClient client = TosClientBuilder()

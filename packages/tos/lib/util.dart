@@ -665,14 +665,6 @@ List<int> _md5EncodeString(String input) {
   return md5.convert(utf8.encode(input)).bytes;
 }
 
-List<int> _md5Encode(List<int> input) {
-  return md5.convert(input).bytes;
-}
-
-String _base64EncodeString(String input) {
-  return Base64Encoder().convert(utf8.encode(input));
-}
-
 String _base64Encode(List<int> input) {
   return Base64Encoder().convert(input);
 }
@@ -979,7 +971,7 @@ void _parseContentsAndCommonPrefixes(Map<String, dynamic> result,
     obj.owner.id = item['Owner']?['ID'] ?? '';
     obj.storageClass = parseStorageClassType(item['StorageClass'] ?? '');
     obj.hashCrc64ecma = item['HashCrc64ecma'] ?? '';
-    List<Map<String, String>> userMeta = item['UserMeta'] ?? [];
+    final userMeta = item['UserMeta'] as List<dynamic>? ?? const [];
     for (var um in userMeta) {
       obj.meta[um['Key'] ?? ''] = um['Value'] ?? '';
     }

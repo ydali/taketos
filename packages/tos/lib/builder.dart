@@ -1,6 +1,8 @@
 part of 'tos.dart';
 
 class TosClientBuilder {
+  // Keep the original builder property available to existing callers.
+  // ignore: library_private_types_in_public_api
   _ConfigHolder configHolder = _ConfigHolder();
   String _ak = '';
   String _sk = '';

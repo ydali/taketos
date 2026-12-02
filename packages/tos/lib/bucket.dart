@@ -139,7 +139,7 @@ class ListBucketsOutput with RequestInfo, _OutputParser {
   Future<void> _parse(_HttpRequest req, HttpClientResponse response,
       Map<String, String> meta) async {
     Map<String, dynamic> result =
-        jsonDecode(await response.transform(utf8.decoder).join());
+        jsonDecode(await req.readText(response));
 
     owner.id = result['Owner']?['ID'] ?? '';
     List<dynamic> buckets = result['Buckets'] ?? [];
