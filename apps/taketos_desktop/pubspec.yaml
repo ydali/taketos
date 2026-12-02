@@ -1,0 +1,22 @@
+name: taketos_desktop
+description: Windows desktop client for Volcengine TOS.
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: ^3.13.3
+resolution: workspace
+dependencies:
+  flutter:
+    sdk: flutter
+  desktop_drop: 0.7.0
+  ffi: ^2.2.0
+  file_selector: ^1.1.0
+  path: ^1.9.1
+  path_provider: ^2.1.6
+  tos: 2.0.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+flutter:
+  uses-material-design: true
