@@ -1,7 +1,7 @@
 name: taketos_desktop
 description: Windows desktop client for Volcengine TOS.
 publish_to: none
-version: 0.1.24+25
+version: 0.1.1
 environment:
   sdk: ^3.14.2
   flutter: ">=3.50.2"
