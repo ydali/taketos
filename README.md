@@ -50,6 +50,17 @@ Pop-Location
 
 协议回归测试使用本机模拟服务器。上游自带的云端测试需要显式设置 `TAKETOS_RUN_UPSTREAM_TESTS=1`，会请求真实 TOS。运行前需检查配置的目标资源及写入操作。
 
+## 自动发布 Windows x64
+
+先更新 `apps/taketos_desktop/pubspec.yaml` 的版本并提交，再把对应的 `v*` 标签推到 GitHub。标签的版本需与桌面应用一致。例如应用版本为 `0.1.3` 时，推送 `v0.1.3`。
+
+```powershell
+git tag -a v0.1.3 -m 'TakeTOS v0.1.3'
+git push origin v0.1.3
+```
+
+[Windows release 工作流](.github/workflows/windows-release.yml) 会从该标签构建，下载小米官网的 MiSans TTF 和许可，验证 ZIP 后发布到 GitHub Releases。可从 Actions 手动运行同一工作流检查构建，生成的 ZIP 在该次运行的 Artifacts 中。
+
 ## 第三方组件
 
 - Dart SDK fork 的来源与许可证见 [上游说明](packages/tos/UPSTREAM.md) 和 [Apache 2.0 许可证](packages/tos/LICENSE)。

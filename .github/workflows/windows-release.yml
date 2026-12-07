@@ -1,0 +1,171 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.deleted }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      asset: ${{ steps.package.outputs.asset }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the release version
+        id: version
+        run: |
+          $match = Select-String -LiteralPath apps/taketos_desktop/pubspec.yaml -Pattern '^version:\s*(\S+)\s*$'
+          if (!$match) { throw 'The desktop pubspec is missing a version.' }
+          $version = $match.Matches[0].Groups[1].Value
+          $tag = 'v' + ($version -split '\+', 2)[0]
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -cne $tag) {
+              throw "Tag $env:GITHUB_REF_NAME must match version $version ($tag)."
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "exe_version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Install Flutter 3.50.2 for Windows x64
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $url = 'https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.2-stable.zip'
+          $sha256 = '66e36808bef44e7eea605e13cb18e809ff6529d4fbda8bb330a0a1e6603775e8'
+          $zip = Join-Path $env:RUNNER_TEMP 'flutter-sdk.zip'
+          curl.exe --fail --silent --show-error --location --retry 3 --max-time 600 --output $zip $url
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $sha256) {
+              throw 'Flutter SDK checksum does not match the official release.'
+          }
+          tar.exe -xf $zip -C $env:RUNNER_TEMP
+          Remove-Item -LiteralPath $zip
+          $bin = Join-Path $env:RUNNER_TEMP 'flutter/bin'
+          & (Join-Path $bin 'flutter.bat') --version
+          $bin >> $env:GITHUB_PATH
+
+      - name: Check and test the desktop app
+        working-directory: apps/taketos_desktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+
+      - name: Test the Dart SDK fork
+        working-directory: packages/tos
+        run: dart test test/request_regression_test.dart
+
+      - name: Package and verify Windows x64 ZIP
+        id: package
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          EXE_VERSION: ${{ steps.version.outputs.exe_version }}
+        run: |
+          $fonts = Join-Path $env:RUNNER_TEMP 'misans-inputs'
+          ./tool/get-misans.ps1 -Destination $fonts
+          ./tool/release-windows.ps1 -MiSansDirectory $fonts
+
+          $expanded = Join-Path $env:RUNNER_TEMP 'verify-release'
+          Expand-Archive -LiteralPath dist/TakeTOS-windows-x64.zip -DestinationPath $expanded
+          $exe = Get-Item -LiteralPath (Join-Path $expanded 'taketos_desktop.exe')
+          if ($exe.VersionInfo.FileVersion -ne $env:EXE_VERSION) {
+              throw "Unexpected EXE version $($exe.VersionInfo.FileVersion)."
+          }
+          $pe = [IO.File]::ReadAllBytes($exe.FullName)
+          $peOffset = [BitConverter]::ToInt32($pe, 0x3c)
+          if ([BitConverter]::ToUInt16($pe, $peOffset + 4) -ne 0x8664) { throw 'EXE is not x64.' }
+          $assets = Join-Path $expanded 'data/flutter_assets'
+          foreach ($name in @('MiSans-Regular.ttf', 'MiSans-Semibold.ttf', 'MiSans-License.pdf')) {
+              $source = Get-FileHash -LiteralPath (Join-Path $fonts $name)
+              $bundled = Get-FileHash -LiteralPath (Join-Path $assets "assets/fonts/$name")
+              if ($source.Hash -ne $bundled.Hash) { throw "Unexpected bundled $name." }
+          }
+          $manifest = Get-Content -LiteralPath (Join-Path $assets 'FontManifest.json') -Raw | ConvertFrom-Json
+          $registered = ($manifest | Where-Object family -eq 'MiSans').fonts
+          if (!(($registered | Where-Object { $_.asset -eq 'assets/fonts/MiSans-Regular.ttf' -and $_.weight -eq 400 })) -or
+              !(($registered | Where-Object { $_.asset -eq 'assets/fonts/MiSans-Semibold.ttf' -and $_.weight -eq 600 }))) {
+              throw 'MiSans Regular and Semibold must both be registered.'
+          }
+          $notices = Get-Content -LiteralPath (Join-Path $expanded 'THIRD_PARTY_NOTICES.txt') -Raw
+          if ($notices -notmatch 'Copyright .*Beijing Xiaomi Mobile Software') { throw 'Missing MiSans copyright notice.' }
+          $name = "TakeTOS-$env:RELEASE_TAG-windows-x64.zip"
+          $archive = "dist/$name"
+          Move-Item -LiteralPath dist/TakeTOS-windows-x64.zip -Destination $archive
+          $sha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "asset=$name" >> $env:GITHUB_OUTPUT
+          "sha256=$sha256" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: dist/${{ steps.package.outputs.asset }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+
+      - name: Publish the verified ZIP to GitHub Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ASSET_NAME: ${{ needs.build.outputs.asset }}
+          ASSET_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $asset = $env:ASSET_NAME
+          if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash -ne $env:ASSET_SHA256) {
+              throw 'The downloaded build artifact does not match the build output.'
+          }
+
+          $currentJson = gh release view $tag --json isDraft,assets,url 2>$null
+          $found = $LASTEXITCODE -eq 0
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($found) {
+              $current = $currentJson | ConvertFrom-Json
+              if (!$current.isDraft) {
+                  if ($current.assets | Where-Object { $_.name -ceq $asset -and $_.state -eq 'uploaded' }) {
+                      Write-Output "Windows ZIP already published at $($current.url)."
+                      exit 0
+                  }
+                  throw "Release $tag is already published without the expected Windows ZIP."
+              }
+          } else {
+              $prerelease = @()
+              if ($tag -match '-') { $prerelease = @('--prerelease') }
+              gh release create $tag --verify-tag --draft --title "TakeTOS $tag" --generate-notes @prerelease
+          }
+
+          gh release upload $tag $asset --clobber
+          $draft = gh release view $tag --json isDraft,assets | ConvertFrom-Json
+          $uploaded = $draft.assets | Where-Object name -CEQ $asset
+          if (!$draft.isDraft -or $uploaded.state -ne 'uploaded' -or $uploaded.digest -ne "sha256:$env:ASSET_SHA256") {
+              throw 'The draft release asset does not match the verified ZIP.'
+          }
+          gh release edit $tag --draft=false
