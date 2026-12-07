@@ -1,2 +1,9 @@
-TakeTOS can use the MiSans typeface when installed on Windows.
+TakeTOS uses the MiSans typeface provided by Xiaomi when bundled or installed on Windows.
+
+MiSans font copyright
+Copyright © 2020-2025 Beijing Xiaomi Mobile Software Co.,Ltd. All Rights Reserved.
+
+In builds with bundled MiSans, the full Xiaomi license agreement is included at
+data/flutter_assets/assets/fonts/MiSans-License.pdf.
+
 MiSans information and license: https://hyperos.mi.com/font/download

@@ -53,4 +53,12 @@ Pop-Location
 ## 第三方组件
 
 - Dart SDK fork 的来源与许可证见 [上游说明](packages/tos/UPSTREAM.md) 和 [Apache 2.0 许可证](packages/tos/LICENSE)。
-- 界面可使用 Windows 中已安装的 MiSans。需要时可从小米官网下载并安装字体，重启应用后生效。默认通过 Windows 系统字体回退，源码构建无需额外安装字体。 [MiSans 下载和许可](https://hyperos.mi.com/font/download)
+- 源码构建可以使用 Windows 中已安装的 MiSans，也会回退到系统字体。TTF 原件保存在本地，发布构建可以将它们嵌入应用。 [MiSans 下载和许可](https://hyperos.mi.com/font/download)
+
+### 打包内置 MiSans 的 Windows 版
+
+从小米官网下载原版 MiSans。将 `MiSans-Regular.ttf`、`MiSans-Semibold.ttf` 和官方协议 PDF 放进同一个本地目录，将 PDF 命名为 `MiSans-License.pdf`。打包脚本从当前 Git 提交导出一份临时源码，将字体和协议放入 Flutter assets。ZIP 会包含字体、协议 PDF 和根目录的 `THIRD_PARTY_NOTICES.txt`。 [小米官方许可 PDF](https://hyperos.mi.com/font-download/MiSans%E5%AD%97%E4%BD%93%E7%9F%A5%E8%AF%86%E4%BA%A7%E6%9D%83%E8%AE%B8%E5%8F%AF%E5%8D%8F%E8%AE%AE.pdf)
+
+```powershell
+.\tool\release-windows.ps1 -FlutterSdk 'C:\SDK\flutter' -MiSansDirectory 'C:\LocalAssets\MiSans'
+```
