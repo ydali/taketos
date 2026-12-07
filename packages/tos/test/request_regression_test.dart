@@ -48,6 +48,7 @@ void main() {
   TosClient client({
     String region = 'cn-beijing',
     String access = 'fake-ak',
+    String token = 'fake-sts',
     bool custom = false,
   }) {
     return HttpOverrides.runWithHttpOverrides(() {
@@ -56,7 +57,7 @@ void main() {
           .region(region)
           .ak(access)
           .sk('fake-sk')
-          .securityToken('fake-sts')
+          .securityToken(token)
           .isCustomDomain(custom)
           .maxRetryCount(0)
           .build();
@@ -217,6 +218,308 @@ void main() {
   });
 
   test(
+    'copies conditionally and renames with a signed destination key',
+    () async {
+      const source = '源目录/a +%#?.bin';
+      const destination = '新目录/sub &+/a +%#?.bin';
+      final operations = <String>[];
+      handle = (request) async {
+        expect(request.method, 'PUT');
+        expect(
+          request.headers.value('authorization'),
+          startsWith('TOS4-HMAC-SHA256'),
+        );
+        expect(
+          await request.fold<int>(0, (sum, bytes) => sum + bytes.length),
+          0,
+        );
+        if (request.uri.queryParameters.containsKey('rename')) {
+          operations.add('rename');
+          expect(request.uri.pathSegments.join('/'), source);
+          expect(request.uri.queryParameters['name'], destination);
+          expect(request.headers.value('x-tos-forbid-overwrite'), 'true');
+          request.response.statusCode = 204;
+        } else {
+          operations.add('copy');
+          expect(request.uri.pathSegments.join('/'), destination);
+          expect(
+            request.headers.value('x-tos-copy-source-if-match'),
+            '"source-etag"',
+          );
+          expect(request.headers.value('if-none-match'), '*');
+          expect(
+            Uri.decodeComponent(request.headers.value('x-tos-copy-source')!),
+            'alpha/$source',
+          );
+          json(request.response, {'ETag': '"copied"'});
+        }
+      };
+      final sdk = client();
+      final copied = await sdk.copyObject(
+        CopyObjectInput('beta', destination, 'alpha', source)
+          ..ifNoneMatch = '*'
+          ..copySourceIfMatch = '"source-etag"',
+      );
+      expect(copied.etag, '"copied"');
+      await sdk.renameObject(RenameObjectInput('alpha', source, destination));
+      expect(operations, ['copy', 'rename']);
+    },
+  );
+
+  test(
+    'multipart copy requests preserve tags, source range and commit guard',
+    () async {
+      const source = '源/a +.bin';
+      const target = '目的地/b +.bin';
+      final steps = <String>[];
+      handle = (request) async {
+        final params = request.uri.queryParameters;
+        final headers = request.headers;
+        expect(headers.value('authorization'), startsWith('TOS4-HMAC-SHA256'));
+        switch (request.method) {
+          case 'GET':
+            expect(params, {'tagging': '', 'versionId': 'v2'});
+            expect(request.uri.pathSegments.join('/'), source);
+            steps.add('tags');
+            json(request.response, {
+              'TagSet': {
+                'Tags': [
+                  {'Key': '项目', 'Value': '+ &'},
+                ],
+              },
+            });
+          case 'PUT':
+            expect(params, {'partNumber': '1', 'uploadId': 'upload-1'});
+            expect(request.uri.pathSegments.join('/'), target);
+            expect(headers.value('x-tos-copy-source-range'), 'bytes=5-27');
+            expect(
+              headers.value('x-tos-copy-source-if-match'),
+              '"source-etag"',
+            );
+            expect(
+              Uri.decodeComponent(headers.value('x-tos-copy-source')!),
+              'alpha/$source?versionId=v2',
+            );
+            expect(
+              await request.fold<int>(0, (sum, bytes) => sum + bytes.length),
+              0,
+            );
+            steps.add('part');
+            json(request.response, {'ETag': '"part-1"'});
+          case 'POST':
+            expect(request.uri.pathSegments.join('/'), target);
+            if (params.containsKey('uploads')) {
+              expect(Uri.splitQueryString(headers.value('x-tos-tagging')!), {
+                '项目': '+ &',
+              });
+              expect(
+                Uri.decodeComponent(headers.value('x-tos-meta-project')!),
+                '内容+',
+              );
+              steps.add('create');
+              json(request.response, {'UploadId': 'upload-1'});
+            } else {
+              expect(params['uploadId'], 'upload-1');
+              expect(headers.value('if-none-match'), '*');
+              final body = jsonDecode(await utf8.decoder.bind(request).join());
+              expect(body['Parts'], [
+                {'PartNumber': 1, 'ETag': '"part-1"'},
+              ]);
+              steps.add('commit');
+              json(request.response, {'ETag': '"destination-etag"'});
+            }
+          default:
+            fail('Unexpected request: ${request.method}');
+        }
+      };
+      final sdk = client();
+      final tags = await sdk.getObjectTagging(
+        GetObjectTaggingInput('alpha', source, 'v2'),
+      );
+      expect(tags.tags, {'项目': '+ &'});
+      final session = await sdk.createMultipartUpload(
+        CreateMultipartUploadInput('beta', target)
+          ..tagging = Uri(queryParameters: tags.tags).query
+          ..meta['project'] = '内容+',
+      );
+      final part = await sdk.uploadPartCopy(
+        UploadPartCopyInput(
+            'beta',
+            target,
+            session.uploadId,
+            1,
+            'alpha',
+            source,
+            'v2',
+          )
+          ..copySourceIfMatch = '"source-etag"'
+          ..copySourceRangeStart = 5
+          ..copySourceRangeEnd = 27,
+      );
+      final result = await sdk.completeMultipartUpload(
+        CompleteMultipartUploadInput('beta', target, session.uploadId)
+          ..ifNoneMatch = '*'
+          ..parts.add(UploadedPart(1, part.etag)),
+      );
+      expect(result.etag, '"destination-etag"');
+      expect(steps, ['tags', 'create', 'part', 'commit']);
+    },
+  );
+
+  test(
+    'bucket and scoped directory login signatures match the transmitted header',
+    () async {
+      List<int> mac(List<int> key, String value) =>
+          Hmac(sha256, key).convert(utf8.encode(value)).bytes;
+
+      handle = (request) async {
+        final date = request.headers.value('x-tos-date')!;
+        final scope = '${date.substring(0, 8)}/cn-beijing/tos/request';
+        final digestHeader = request.headers.value('x-tos-content-sha256');
+        final sts = request.headers.value('x-tos-security-token');
+        final headers = {
+          'host': request.headers.value('host')!,
+          if (digestHeader != null) 'x-tos-content-sha256': digestHeader,
+          'x-tos-date': date,
+          if (sts != null) 'x-tos-security-token': sts,
+        };
+        final signedHeaders = headers.keys.join(';');
+        final canonical = [
+          'GET',
+          '/',
+          request.uri.query,
+          headers.entries
+              .map((entry) => '${entry.key}:${entry.value}\n')
+              .join(),
+          signedHeaders,
+          digestHeader ?? sha256.convert(const <int>[]).toString(),
+        ].join('\n');
+        final message = [
+          'TOS4-HMAC-SHA256',
+          date,
+          scope,
+          sha256.convert(utf8.encode(canonical)),
+        ].join('\n');
+        final signingKey = scope
+            .split('/')
+            .fold<List<int>>(utf8.encode('fake-sk'), mac);
+        final signature = Hmac(
+          sha256,
+          signingKey,
+        ).convert(utf8.encode(message));
+        final expected =
+            'TOS4-HMAC-SHA256 Credential=fake-ak/$scope, '
+            'SignedHeaders=$signedHeaders, Signature=$signature';
+        if (request.headers.value('authorization') != expected) {
+          request.response.statusCode = 403;
+          json(request.response, {'Code': 'SignatureDoesNotMatch'});
+          return;
+        }
+
+        expect(digestHeader, 'UNSIGNED-PAYLOAD');
+        if (request.uri.query.isEmpty) {
+          expect(sts, isNull);
+          json(request.response, {'Buckets': []});
+        } else {
+          expect(sts, 'fake-sts');
+          expect(request.uri.queryParameters['prefix'], '素材 +/');
+          json(request.response, {'Name': 'alpha', 'Contents': []});
+        }
+      };
+
+      await client(token: '').listBuckets(ListBucketsInput());
+      await client().listObjectsType2(
+        ListObjectsType2Input('alpha', '素材 +/', 250)..delimiter = '/',
+      );
+    },
+  );
+
+  test(
+    'signature failure compares only the signed request and signature',
+    () async {
+      var changeQuery = false;
+      handle = (request) async {
+        final auth = request.headers.value('authorization')!;
+        final date = request.headers.value('x-tos-date')!;
+        final scope = '${date.substring(0, 8)}/cn-shanghai/tos/request';
+        final fields = 'host;x-tos-content-sha256;x-tos-date';
+        final query = changeQuery ? 'list-type=2' : request.uri.query;
+        final canonical = [
+          'GET',
+          '/',
+          query,
+          fields
+              .split(';')
+              .map((name) => '$name:${request.headers.value(name)}\n')
+              .join(),
+          fields,
+          'UNSIGNED-PAYLOAD',
+        ].join('\n');
+        final serverInput = [
+          'TOS4-HMAC-SHA256',
+          date,
+          scope,
+          sha256.convert(utf8.encode(canonical)),
+        ].join('\n');
+        request.response.statusCode = 403;
+        request.response.headers.set('x-tos-ec', '0002-00000024');
+        json(request.response, {
+          'Code': 'SignatureDoesNotMatch',
+          'RequestId': 'request-in-body',
+          'StringToSign': serverInput,
+          'SignatureProvided': auth.split('Signature=').last,
+          'canonical_request': canonical,
+        });
+      };
+
+      final sdk = client(region: 'cn-shanghai', token: '');
+      final input = ListObjectsType2Input('alpha', '', 250)
+        ..encodingType = 'url'
+        ..delimiter = '/';
+      await expectLater(
+        sdk.listObjectsType2(input),
+        throwsA(
+          isA<TosServerException>()
+              .having(
+                (e) => e.signatureComparison?.requestMatches,
+                'request match',
+                true,
+              )
+              .having(
+                (e) => e.signatureComparison?.signatureMatches,
+                'signature match',
+                true,
+              )
+              .having((e) => e.requestId, 'request ID', 'request-in-body')
+              .having((e) => e.ec, 'error code', '0002-00000024'),
+        ),
+      );
+      changeQuery = true;
+      await expectLater(
+        sdk.listObjectsType2(input),
+        throwsA(
+          isA<TosServerException>()
+              .having(
+                (e) => e.signatureComparison?.requestMatches,
+                'request match',
+                false,
+              )
+              .having(
+                (e) => e.signatureComparison?.signatureMatches,
+                'signature match',
+                true,
+              )
+              .having(
+                (e) => e.signatureComparison?.differences,
+                'differing parts',
+                [TosSigningComponent.query],
+              ),
+        ),
+      );
+    },
+  );
+
+  test(
     'TOS V4 uses unsigned streaming payloads and honors explicit SHA-256',
     () async {
       handle = (request) async {
@@ -233,8 +536,13 @@ void main() {
             .split(';')
             .map((name) => '$name:${request.headers.value(name)!}\n')
             .join();
-        final digest =
-            request.headers.value('x-tos-content-sha256') ?? 'UNSIGNED-PAYLOAD';
+        final digest = request.headers.value('x-tos-content-sha256');
+        expect(
+          digest,
+          request.uri.path.endsWith('/explicit.zip')
+              ? sha256.convert([1, 2, 3]).toString()
+              : 'UNSIGNED-PAYLOAD',
+        );
         final canonical = [
           request.method,
           wirePath,
@@ -273,6 +581,39 @@ void main() {
           ..contentLength = 3
           ..contentSha256 = sha256.convert([1, 2, 3]).toString(),
       );
+    },
+  );
+
+  test(
+    'per-request retry count overrides defaults and honors retry false',
+    () async {
+      final attempts = <String?>[];
+      handle = (request) async {
+        attempts.add(request.headers.value('x-sdk-retry-count'));
+        if (attempts.length == 1 || request.method == 'PUT') {
+          request.response.statusCode = 503;
+          json(request.response, {'Code': 'ServiceUnavailable'});
+          return;
+        }
+        json(request.response, {'Contents': []});
+      };
+
+      final sdk = client();
+      await sdk.listObjectsType2(
+        ListObjectsType2Input('alpha')
+          ..options = const TosRequestOptions(maxRetries: 1),
+      );
+      expect(attempts, [null, 'attempt=1; max=1']);
+
+      await expectLater(
+        sdk.putObject(
+          PutObjectInput('alpha', 'file.bin')
+            ..contentLength = 0
+            ..options = const TosRequestOptions(maxRetries: 2, retry: false),
+        ),
+        throwsA(isA<TosServerException>()),
+      );
+      expect(attempts, [null, 'attempt=1; max=1', null]);
     },
   );
 

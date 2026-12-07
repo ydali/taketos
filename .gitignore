@@ -1,10 +1,52 @@
+# Dart and Flutter tooling
 .dart_tool/
-.flutter-plugins-dependencies
 .packages
-**/build/
-**/coverage/
+.pub/
+.pub-cache/
+.flutter-plugins
+.flutter-plugins-dependencies
+.widget_preview/
+build/
+coverage/
 **/windows/flutter/ephemeral/
+app.*.symbols
+app.*.map.json
+
+# IDE and operating system files
+.idea/
+**/.vs/
+*.iml
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+.envrc
+.aws/
+*.pem
+*.key
+*.pfx
+*.p12
+workspace.json
+workspace.json.*.tmp
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+.taketos-*.part
+
+# Release output and local test fixtures
 /dist/
-/packages/tos/test/bigfile.txt
 *.tar.gz
 *.zip
+/packages/tos/test/bigfile.txt
+/apps/taketos_desktop/assets/fonts/MiSans*

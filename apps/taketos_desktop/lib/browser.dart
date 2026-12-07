@@ -1,11 +1,18 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:tos/enum.dart';
+import 'package:tos/exception.dart';
 import 'package:tos/tos.dart';
 
 import 'local_store.dart';
 import 'models.dart';
+import 'transfers.dart' show maxObjectBytes, partSizeFor;
+
+part 'object_operations.dart';
+part 'multipart_copy.dart';
+part 'folder_copy.dart';
 
 typedef ClientFactory = TosClient Function(
   Connection connection,
@@ -20,7 +27,9 @@ class BrowserController extends ChangeNotifier {
   final WorkspaceStore store;
   final ClientFactory _newClient;
   final connections = <Connection>[];
+  final _recentIds = <String>[];
   final tabs = <BrowserTab>[];
+  final favorites = <FavoritePath>[];
   final discovered = <String, List<BucketTarget>>{};
   final connectionErrors = <String, Object>{};
   final discovering = <String>{};
@@ -28,6 +37,13 @@ class BrowserController extends ChangeNotifier {
   final _requests = <BrowserTab, TosCancellation>{};
   BrowserTab? active;
   Object? settingsError;
+  TransferSettings transferSettings = const TransferSettings();
+
+  void updateTransferSettings(TransferSettings settings) {
+    transferSettings = settings;
+    _changed(persist: true);
+  }
+
   bool restoring = true;
   bool _disposed = false;
 
@@ -49,6 +65,37 @@ class BrowserController extends ChangeNotifier {
 
   Connection? connectionFor(String id) =>
       connections.where((item) => item.id == id).firstOrNull;
+
+  List<Connection> get recentConnections =>
+      _recentIds.map(connectionFor).whereType<Connection>().toList();
+
+  void removeHistory(Connection profile) {
+    _recentIds.remove(profile.id);
+    _changed(persist: true);
+  }
+
+  void renameHistory(Connection profile, String name) {
+    if (connectionFor(profile.id) != profile) return;
+    profile.name = name.isEmpty ? '-' : name;
+    _changed(persist: true);
+  }
+
+  FavoritePath? favoriteFor(BrowserTab tab) =>
+      favorites.where((favorite) => favorite.matches(tab)).firstOrNull;
+
+  void toggleFavorite(BrowserTab tab) {
+    final existing = favoriteFor(tab);
+    if (existing == null) {
+      favorites.add(FavoritePath(tab.target, tab.prefix));
+      _changed(persist: true);
+    } else {
+      removeFavorite(existing);
+    }
+  }
+
+  void removeFavorite(FavoritePath favorite) {
+    if (favorites.remove(favorite)) _changed(persist: true);
+  }
 
   TosClient clientFor(BucketTarget target) {
     final profile = connectionFor(target.connectionId);
@@ -89,17 +136,27 @@ class BrowserController extends ChangeNotifier {
     try {
       final data = await store.load();
       if (_disposed) return;
+      transferSettings = TransferSettings.fromJson(
+        data['transferSettings'] as Map<String, dynamic>?,
+      );
       for (final value in data['connections'] as List<dynamic>? ?? const []) {
         final entry = value as Map<String, dynamic>;
         final secret = entry['credentials'] as Map<String, dynamic>?;
+        final stored = secret == null ? null : Credentials.fromJson(secret);
+        final autoLogin = entry['autoLogin'] as bool? ?? (stored != null);
         connections.add(
           Connection(
             id: entry['id'] as String,
             name: entry['name'] as String,
             region: entry['region'] as String,
             endpoint: entry['endpoint'] as String,
-            credentials: secret == null ? null : Credentials.fromJson(secret),
-            remember: secret != null,
+            credentials: autoLogin ? stored : null,
+            storedCredentials: stored,
+            remember: stored != null,
+            autoLogin: autoLogin,
+            accessKeyId: entry['accessKeyId'] as String?,
+            accessPath: entry['accessPath'] as String? ?? '',
+            customEndpoint: entry['customEndpoint'] as bool?,
             saved: (entry['saved'] as List<dynamic>? ?? const [])
                 .map(
                   (item) => BucketTarget.fromJson(item as Map<String, dynamic>),
@@ -107,6 +164,17 @@ class BrowserController extends ChangeNotifier {
                 .toList(),
           ),
         );
+      }
+      _recentIds.addAll(
+        (data['recentConnections'] as List<dynamic>?)?.cast<String>() ??
+            connections.reversed.map((profile) => profile.id),
+      );
+      for (final value in data['favorites'] as List<dynamic>? ?? const []) {
+        final favorite = FavoritePath.fromJson(value as Map<String, dynamic>);
+        if (connectionFor(favorite.target.connectionId) != null &&
+            favorite.target.includes(favorite.prefix)) {
+          favorites.add(favorite);
+        }
       }
       for (final value in data['tabs'] as List<dynamic>? ?? const []) {
         final tab = value as Map<String, dynamic>;
@@ -128,39 +196,149 @@ class BrowserController extends ChangeNotifier {
       _changed();
     }
     if (_disposed) return;
-    for (final profile in connections.where(
-      (item) => item.credentials != null,
-    )) {
-      unawaited(discover(profile));
+    for (final profile in connections) {
+      if (profile.credentials == null) continue;
+      final target = profile.initialTarget;
+      if (target == null) {
+        unawaited(discover(profile));
+      } else if (!tabs.any((tab) => tab.target.id == target.id)) {
+        final tab = BrowserTab(target, target.root);
+        tabs.add(tab);
+        active ??= tab;
+      }
     }
     final current = active;
-    if (current != null) unawaited(refresh(current));
+    if (current != null &&
+        connectionFor(current.target.connectionId)?.credentials != null) {
+      unawaited(refresh(current));
+    } else {
+      _changed();
+    }
   }
 
-  Future<void> saveConnection(Connection profile) async {
+  Future<void> connect(Connection profile) async {
+    final target = profile.initialTarget;
+    final client = _newClient(profile, profile.region, profile.endpoint);
+    List<BucketTarget>? buckets;
+    BrowserTab? preview;
+    try {
+      if (target == null) {
+        buckets = await _listBuckets(profile, client);
+      } else {
+        final output = await client.listObjectsType2(
+          _listingInput(target, target.root),
+        );
+        final tab = BrowserTab(target, target.root);
+        _applyListing(tab, output, cursor: '');
+        preview = tab;
+      }
+      if (_disposed) return;
+    } on TosServerException catch (error) {
+      if (target == null && error.code == 'AccessDenied') {
+        throw StateError(
+          '没有列桶权限，请填写已授权的桶或目录作为访问路径。\n'
+          '${describeError(error)}',
+        );
+      }
+      rethrow;
+    } finally {
+      if (_disposed || (buckets == null && preview == null)) client.close();
+    }
+    _clients[(profile, profile.region, profile.endpoint)] = client;
     final index = connections.indexWhere((item) => item.id == profile.id);
+    final previous = index == -1 ? null : connections[index];
+
+    BucketTarget rebase(BucketTarget entry) =>
+        previous != null &&
+            entry.endpoint == previous.endpoint &&
+            entry.region == previous.region
+        ? BucketTarget(
+            entry.connectionId,
+            entry.bucket,
+            profile.region,
+            profile.endpoint,
+            entry.root,
+          )
+        : entry;
+
+    for (var i = 0; i < profile.saved.length; i++) {
+      profile.saved[i] = rebase(profile.saved[i]);
+    }
     if (index < 0) {
       connections.add(profile);
     } else {
       connections[index] = profile;
+      for (var i = 0; i < favorites.length; i++) {
+        final favorite = favorites[i];
+        if (favorite.target.connectionId != profile.id) continue;
+        final target = rebase(favorite.target);
+        if (target != favorite.target) {
+          favorites[i] = FavoritePath(target, favorite.prefix);
+        }
+      }
       for (final tab in tabs.where(
         (tab) => tab.target.connectionId == profile.id,
       )) {
         _requests.remove(tab)?.cancel();
         tab.generation++;
+        tab.target = rebase(tab.target);
         tab.loading = false;
         tab.loaded = false;
         tab.error = null;
+        tab.rows.clear();
+        tab.selected.clear();
+        tab.next = '';
       }
     }
+    _recentIds
+      ..remove(profile.id)
+      ..insert(0, profile.id);
+    final counts = <String, int>{};
+    _recentIds.removeWhere((id) {
+      final entry = connectionFor(id);
+      if (entry == null) return true;
+      final ak = entry.accessKeyId.isEmpty ? id : entry.accessKeyId;
+      if (!counts.containsKey(ak) && counts.length >= 100) return true;
+      final count = counts.update(ak, (value) => value + 1, ifAbsent: () => 1);
+      return count > 500;
+    });
+    discovering.remove(profile.id);
+    connectionErrors.remove(profile.id);
     discovered.remove(profile.id);
-    _changed(persist: true);
-    if (active?.target.connectionId == profile.id) unawaited(refresh(active!));
-    await discover(profile);
+    if (buckets != null) discovered[profile.id] = buckets;
+    if (target != null) {
+      profile.saved.removeWhere(
+        (entry) => entry.bucket == target.bucket && entry.root == target.root,
+      );
+      profile.saved.add(target);
+      final tab =
+          tabs
+              .where(
+                (entry) =>
+                    entry.target.id == target.id && entry.prefix == target.root,
+              )
+              .firstOrNull ??
+          preview!;
+      if (!tabs.contains(tab)) tabs.add(tab);
+      if (!identical(tab, preview)) tab.rows.addAll(preview!.rows);
+      tab.search = '';
+      tab.next = preview!.next;
+      tab.loaded = true;
+      activate(tab);
+    } else {
+      _changed(persist: true);
+      if (active?.target.connectionId == profile.id) {
+        unawaited(refresh(active!));
+      }
+    }
   }
 
   void removeConnection(Connection profile) {
     connections.removeWhere((item) => item.id == profile.id);
+    favorites.removeWhere(
+      (favorite) => favorite.target.connectionId == profile.id,
+    );
+    _recentIds.remove(profile.id);
     discovered.remove(profile.id);
     connectionErrors.remove(profile.id);
     discovering.remove(profile.id);
@@ -177,8 +355,7 @@ class BrowserController extends ChangeNotifier {
   }
 
   Future<void> discover(Connection profile) async {
-    if (profile.credentials == null) return;
-    discovering.add(profile.id);
+    if (profile.credentials == null || !discovering.add(profile.id)) return;
     connectionErrors.remove(profile.id);
     _changed();
     try {
@@ -188,29 +365,10 @@ class BrowserController extends ChangeNotifier {
         profile.region,
         profile.endpoint,
       );
-      final output = await clientFor(target).listBuckets(
-        ListBucketsInput()
-          ..options = const TosRequestOptions(timeout: Duration(seconds: 30)),
-      );
-      if (connectionFor(profile.id) != profile) return;
-      final buckets = <BucketTarget>[];
-      for (final bucket in output.buckets) {
-        final region = bucket.location;
-        if (!validRegion(region)) continue;
-        try {
-          buckets.add(
-            BucketTarget(
-              profile.id,
-              bucket.name,
-              region,
-              endpointFor(bucket.extranetEndpoint, region),
-            ),
-          );
-        } on FormatException {
-          // One unsupported endpoint should not hide the remaining buckets.
-        }
+      final buckets = await _listBuckets(profile, clientFor(target));
+      if (connectionFor(profile.id) == profile) {
+        discovered[profile.id] = buckets;
       }
-      discovered[profile.id] = buckets;
     } catch (error) {
       if (connectionFor(profile.id) == profile) {
         connectionErrors[profile.id] = error;
@@ -221,6 +379,37 @@ class BrowserController extends ChangeNotifier {
         _changed();
       }
     }
+  }
+
+  Future<List<BucketTarget>> _listBuckets(
+    Connection profile,
+    TosClient client,
+  ) async {
+    final output = await client.listBuckets(
+      ListBucketsInput()
+        ..options = const TosRequestOptions(timeout: Duration(seconds: 30)),
+    );
+    final buckets = <BucketTarget>[];
+    for (final bucket in output.buckets) {
+      final region = bucket.location;
+      if (!validRegion(region) ||
+          (profile.customEndpoint && region != profile.region)) {
+        continue;
+      }
+      try {
+        final endpoint = profile.customEndpoint
+            ? profile.endpoint
+            : endpointFor(
+                profile.https ? bucket.extranetEndpoint : '',
+                region,
+                https: profile.https,
+              );
+        buckets.add(BucketTarget(profile.id, bucket.name, region, endpoint));
+      } on FormatException {
+        // One unsupported endpoint should not hide the remaining buckets.
+      }
+    }
+    return buckets;
   }
 
   BrowserTab saveTarget(BucketTarget target) {
@@ -315,7 +504,29 @@ class BrowserController extends ChangeNotifier {
     unawaited(refresh(tab));
   }
 
-  void selectionChanged(BrowserTab tab, String key, {required bool toggle}) {
+  void selectionChanged(
+    BrowserTab tab,
+    String key, {
+    required bool toggle,
+    bool extend = false,
+  }) {
+    if (extend && tab.selectionAnchor != null) {
+      final start = tab.rows.indexWhere(
+        (row) => row.key == tab.selectionAnchor,
+      );
+      final end = tab.rows.indexWhere((row) => row.key == key);
+      if (start >= 0 && end >= 0) {
+        if (!toggle) tab.selected.clear();
+        final first = start < end ? start : end;
+        final last = start < end ? end : start;
+        tab.selected.addAll(
+          tab.rows.getRange(first, last + 1).map((row) => row.key),
+        );
+        _changed();
+        return;
+      }
+    }
+    tab.selectionAnchor = key;
     if (!toggle) {
       tab.selected
         ..clear()
@@ -324,6 +535,60 @@ class BrowserController extends ChangeNotifier {
       tab.selected.add(key);
     }
     _changed();
+  }
+
+  void selectLoadedRows(BrowserTab tab, {required bool selected}) {
+    tab.selected.clear();
+    tab.selectionAnchor = null;
+    if (selected) tab.selected.addAll(tab.rows.map((row) => row.key));
+    _changed();
+  }
+
+  void sortRows(BrowserTab tab, FileSortColumn column) {
+    tab.sortAscending = tab.sortColumn != column || !tab.sortAscending;
+    tab.sortColumn = column;
+    _sortRows(tab);
+    _changed();
+  }
+
+  void _sortRows(BrowserTab tab) {
+    final column = tab.sortColumn;
+    if (column == null) return;
+    final direction = tab.sortAscending ? 1 : -1;
+
+    int byName(ObjectRow a, ObjectRow b) {
+      final name = a
+          .nameAt(tab.prefix)
+          .toLowerCase()
+          .compareTo(b.nameAt(tab.prefix).toLowerCase());
+      return name == 0 ? a.key.compareTo(b.key) : name;
+    }
+
+    int compareValues<T>(T? a, T? b, int Function(T, T) compare) {
+      if (a == null) return b == null ? 0 : 1;
+      if (b == null) return -1;
+      return direction * compare(a, b);
+    }
+
+    tab.rows.sort((a, b) {
+      if (a.isFolder != b.isFolder) return a.isFolder ? -1 : 1;
+      if (column == FileSortColumn.name) return direction * byName(a, b);
+      if (a.isFolder) return byName(a, b);
+      final order = switch (column) {
+        FileSortColumn.name => 0,
+        FileSortColumn.size => compareValues(
+          a.size,
+          b.size,
+          (x, y) => x.compareTo(y),
+        ),
+        FileSortColumn.modified => compareValues(
+          a.modified,
+          b.modified,
+          (x, y) => x.compareTo(y),
+        ),
+      };
+      return order == 0 ? byName(a, b) : order;
+    });
   }
 
   Future<void> refresh(BrowserTab tab) => _load(tab);
@@ -344,6 +609,7 @@ class BrowserController extends ChangeNotifier {
     if (!append) {
       tab.rows.clear();
       tab.selected.clear();
+      tab.selectionAnchor = null;
       tab.next = '';
     }
     tab.loading = true;
@@ -351,49 +617,15 @@ class BrowserController extends ChangeNotifier {
     _changed();
     try {
       final output = await clientFor(tab.target).listObjectsType2(
-        ListObjectsType2Input(tab.target.bucket, '$prefix${tab.search}', 250)
-          ..delimiter = '/'
-          ..listOnlyOnce = true
-          ..encodingType = 'url'
-          ..continuationToken = cursor
-          ..options = TosRequestOptions(
-            cancellation: cancellation,
-            timeout: const Duration(seconds: 30),
-          ),
+        _listingInput(
+          tab.target,
+          '$prefix${tab.search}',
+          cursor: cursor,
+          cancellation: cancellation,
+        ),
       );
       if (tab.generation != generation || _disposed) return;
-      String decode(String key) =>
-          output.encodingType == 'url' ? Uri.decodeComponent(key) : key;
-      final page = <String, ObjectRow>{};
-      for (final entry in output.commonPrefixes) {
-        final key = decode(entry.prefix);
-        if (key.startsWith(prefix) && key != prefix) {
-          page[key] = ObjectRow(key, isFolder: true);
-        }
-      }
-      for (final entry in output.contents) {
-        final key = decode(entry.key);
-        if (!key.startsWith(prefix) || key == prefix) continue;
-        page.putIfAbsent(
-          key,
-          () => ObjectRow(
-            key,
-            isFolder: key.endsWith('/'),
-            size: entry.size,
-            modified: entry.lastModified,
-            storage: entry.storageClass == null
-                ? null
-                : transStorageClassType(entry.storageClass!),
-            etag: entry.etag,
-          ),
-        );
-      }
-      final existing = tab.rows.map((row) => row.key).toSet();
-      tab.rows.addAll(page.values.where((row) => !existing.contains(row.key)));
-      if (reveal != null && page.containsKey(reveal)) tab.selected.add(reveal);
-      tab.next = output.isTruncated && output.nextContinuationToken != cursor
-          ? output.nextContinuationToken
-          : '';
+      _applyListing(tab, output, cursor: cursor, reveal: reveal);
     } catch (error) {
       if (tab.generation == generation) tab.error = error;
     } finally {
@@ -404,6 +636,61 @@ class BrowserController extends ChangeNotifier {
         _changed();
       }
     }
+  }
+
+  ListObjectsType2Input _listingInput(
+    BucketTarget target,
+    String prefix, {
+    String cursor = '',
+    TosCancellation? cancellation,
+  }) => ListObjectsType2Input(target.bucket, prefix, 250)
+    ..delimiter = '/'
+    ..listOnlyOnce = true
+    ..encodingType = 'url'
+    ..continuationToken = cursor
+    ..options = TosRequestOptions(
+      cancellation: cancellation,
+      timeout: const Duration(seconds: 30),
+    );
+
+  void _applyListing(
+    BrowserTab tab,
+    ListObjectsType2Output output, {
+    required String cursor,
+    String? reveal,
+  }) {
+    final prefix = tab.prefix;
+    final page = <String, ObjectRow>{};
+    for (final entry in output.commonPrefixes) {
+      final key = decodeListedTosKey(entry.prefix, output.encodingType);
+      if (key.startsWith(prefix) && key != prefix) {
+        page[key] = ObjectRow(key, isFolder: true);
+      }
+    }
+    for (final entry in output.contents) {
+      final key = decodeListedTosKey(entry.key, output.encodingType);
+      if (!key.startsWith(prefix) || key == prefix) continue;
+      page.putIfAbsent(
+        key,
+        () => ObjectRow(
+          key,
+          isFolder: key.endsWith('/'),
+          size: entry.size,
+          modified: entry.lastModified,
+          storage: entry.storageClass == null
+              ? null
+              : transStorageClassType(entry.storageClass!),
+          etag: entry.etag,
+        ),
+      );
+    }
+    final existing = tab.rows.map((row) => row.key).toSet();
+    tab.rows.addAll(page.values.where((row) => !existing.contains(row.key)));
+    _sortRows(tab);
+    if (reveal != null && page.containsKey(reveal)) tab.selected.add(reveal);
+    tab.next = output.isTruncated && output.nextContinuationToken != cursor
+        ? output.nextContinuationToken
+        : '';
   }
 
   Future<void> createFolder(BrowserTab tab, String name) async {
@@ -442,10 +729,15 @@ class BrowserController extends ChangeNotifier {
                   .map<Map<String, Object?>>(
                     (profile) => {
                       ...profile.toJson(),
-                      if (profile.remember && profile.credentials != null)
-                        'credentials': profile.credentials!.toJson(),
+                      if (profile.rememberedCredentials case final secret?)
+                        'credentials': secret.toJson(),
                     },
                   )
+                  .toList(),
+              'recentConnections': List<String>.of(_recentIds),
+              'transferSettings': transferSettings.toJson(),
+              'favorites': favorites
+                  .map((favorite) => favorite.toJson())
                   .toList(),
               'tabs': tabs.map((tab) => tab.toJson()).toList(),
               'active': active == null ? 0 : tabs.indexOf(active!),

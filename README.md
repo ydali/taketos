@@ -1,14 +1,30 @@
 # TakeTOS
 
-TakeTOS 是面向 Windows 的火山引擎 TOS 桌面文件管理器。左侧按连接组织存储桶和授权路径。每个标签页有独立导航历史，鼠标后退和 Alt+左箭头都作用于当前标签页。底部传输队列跨标签页运行。
+TakeTOS 是面向 Windows 的火山引擎对象存储（TOS）客户端。它可以同时保留多个 AK 会话，在每个连接下浏览多个授权的桶或目录。标签页各自维护导航历史，鼠标侧键和 Alt + 左右方向键只作用于当前标签页。
 
-- `apps/taketos_desktop` 是 Flutter 应用。
-- `packages/tos` 是基于 pub.dev `tos` 2.0.0 的 Dart SDK fork。来源及许可证见 [UPSTREAM.md](packages/tos/UPSTREAM.md)。
-- 根 `pubspec.lock` 记录 Flutter 和 SDK 的共享依赖解析。
+## 功能
 
-## 开发和测试
+- **连接与浏览**支持 AK/SK、STS Token、自定义 Endpoint 和受限目录。支持多标签页、收藏路径、按名称前缀查找、多选和列排序。
+- **文件操作**支持上传和下载文件或目录、新建目录、复制 TOS 地址、服务端复制，以及同桶文件移动和重命名。上传遇到同名对象时会提示处理冲突。
+- **传输队列与历史**可展开目录任务查看单个文件，整体暂停、取消或重试。传输历史会保存在本地，可主动清理。带有效断点的上传或下载可在重启后从历史继续。
+- **后台与定时上传**关闭窗口后应用留在系统托盘，可继续传输。同一 Windows 用户只运行一个实例。每日上传策略在应用运行时检查，包括驻留托盘期间，只上传远端缺少的文件。
 
-在 Windows 使用 Flutter 3.47.4、Dart 3.13.3 或兼容版本。Windows Release 构建需要 Visual Studio 或 Build Tools 的 **Desktop development with C++** 工作负载，包含 MSVC、CMake 和 Windows SDK。
+## 运行和升级
+
+解压整个 Windows x64 ZIP，运行 `taketos_desktop.exe`。升级前可在托盘菜单选择「退出 TakeTOS」，再解压新版并启动。登录信息、收藏、设置和传输历史保存在当前 Windows 用户目录，换一个目录运行新版也可以继续使用。
+
+| 文件 | Windows 路径 |
+| --- | --- |
+| 连接、收藏和工作区设置 | `%APPDATA%\com.taketos\TakeTOS\workspace.json` |
+| 传输历史、断点和定时上传 | `%LOCALAPPDATA%\com.taketos\TakeTOS\transfers.sqlite3` |
+
+勾选「记住密钥」后，凭证使用当前 Windows 用户的 DPAPI 加密保存。获得列桶权限的连接可以显示对应的桶列表。只获得单桶或目录权限时，在 AK 登录表单填写桶所在地域，以及 `tos://桶名/目录/` 格式的访问路径。
+
+## 从源码构建
+
+本仓库是 Dart workspace。`apps/taketos_desktop/` 是 Flutter 桌面端，`packages/tos/` 是基于 `tos` 2.0.0 的 Dart SDK fork。根目录的 `pubspec.lock` 记录共享依赖版本。
+
+使用 Flutter 3.50.2、Dart 3.14.2 或兼容版本。Windows 构建需要 Visual Studio 或 Build Tools 的 **Desktop development with C++** 工作负载，包含 MSVC、CMake 和 Windows SDK。可用 `flutter doctor -v` 检查 Windows 工具链。
 
 从仓库根目录运行以下 PowerShell 命令。
 
@@ -22,19 +38,19 @@ Pop-Location
 Push-Location packages/tos
 dart test test/request_regression_test.dart
 Pop-Location
+
+.\tool\release-windows.ps1
 ```
 
-SDK 默认测试仅访问本机模拟服务器。上游自带的示例测试可在设置 `TAKETOS_RUN_UPSTREAM_TESTS=1` 后显式运行。运行前请检查测试使用的目标资源及云端写入操作。
+发布脚本生成 `dist/TakeTOS-windows-x64.zip`。它默认使用 PATH 中的 Flutter，也支持传入 SDK 根目录。
 
-## 内部发布
+```powershell
+.\tool\release-windows.ps1 -FlutterSdk 'C:\SDK\flutter'
+```
 
-从仓库根目录执行 `.\tool\release-windows.ps1`，生成 `dist/TakeTOS-windows-x64.zip`。解压整个 ZIP 后运行 `taketos_desktop.exe`。
+协议回归测试使用本机模拟服务器。上游自带的云端测试需要显式设置 `TAKETOS_RUN_UPSTREAM_TESTS=1`，会请求真实 TOS。运行前需检查配置的目标资源及写入操作。
 
-正式分发前，用两个不同地域的测试桶验证 AK/SK、STS 更新、受限路径和鼠标侧键。传输验收包含一个大于 5 GiB 的文件，上传后下载并比对 SHA-256，再验证断网重试和上传冲突。本地单元测试可验证协议和队列行为。
+## 第三方组件
 
-## 使用
-
-1. 选择「新建连接」，输入地域和 AK/SK。也可以提供 STS Token。勾选记住凭证时，凭证使用当前 Windows 用户的 DPAPI 加密。
-2. 从侧栏进入桶。凭证只允许某个桶或前缀时，使用「添加路径」。
-3. 复制对象的 `tos://` 地址可在 TakeTOS 地址栏打开。团队成员使用各自的权限。
-4. 小文件走普通上传，达到 128 MiB 时自动分片。失败分片在当前进程内可重试。退出后任务队列不会恢复。下载同名文件会保留现有文件并生成新文件名。
+- Dart SDK fork 的来源与许可证见 [上游说明](packages/tos/UPSTREAM.md) 和 [Apache 2.0 许可证](packages/tos/LICENSE)。
+- 界面可使用 Windows 中已安装的 MiSans。需要时可从小米官网下载并安装字体，重启应用后生效。默认通过 Windows 系统字体回退，源码构建无需额外安装字体。 [MiSans 下载和许可](https://hyperos.mi.com/font/download)

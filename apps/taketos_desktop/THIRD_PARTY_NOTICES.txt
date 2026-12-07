@@ -1,0 +1,2 @@
+TakeTOS can use the MiSans typeface when installed on Windows.
+MiSans information and license: https://hyperos.mi.com/font/download

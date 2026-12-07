@@ -3,6 +3,8 @@
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
+#include <algorithm>
+
 #include "resource.h"
 
 namespace {
@@ -16,8 +18,6 @@ namespace {
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
-constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
-
 /// Registry key for app theme preference.
 ///
 /// A value of 0 indicates apps should use dark mode. A non-zero or missing
@@ -30,12 +30,6 @@ constexpr const wchar_t kGetPreferredBrightnessRegValue[] = L"AppsUseLightTheme"
 static int g_active_window_count = 0;
 
 using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
-
-// Scale helper to convert logical scaler values to physical using passed in
-// scale factor
-int Scale(int source, double scale_factor) {
-  return static_cast<int>(source * scale_factor);
-}
 
 // Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
 // This API is only needed for PerMonitor V1 awareness mode.
@@ -88,9 +82,10 @@ WindowClassRegistrar* WindowClassRegistrar::instance_ = nullptr;
 
 const wchar_t* WindowClassRegistrar::GetWindowClass() {
   if (!class_registered_) {
-    WNDCLASS window_class{};
+    WNDCLASSEX window_class{};
+    window_class.cbSize = sizeof(window_class);
     window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    window_class.lpszClassName = kWindowClassName;
+    window_class.lpszClassName = kTakeTosWindowClass;
     window_class.style = CS_HREDRAW | CS_VREDRAW;
     window_class.cbClsExtra = 0;
     window_class.cbWndExtra = 0;
@@ -100,14 +95,14 @@ const wchar_t* WindowClassRegistrar::GetWindowClass() {
     window_class.hbrBackground = 0;
     window_class.lpszMenuName = nullptr;
     window_class.lpfnWndProc = Win32Window::WndProc;
-    RegisterClass(&window_class);
+    RegisterClassEx(&window_class);
     class_registered_ = true;
   }
-  return kWindowClassName;
+  return kTakeTosWindowClass;
 }
 
 void WindowClassRegistrar::UnregisterWindowClass() {
-  UnregisterClass(kWindowClassName, nullptr);
+  UnregisterClass(kTakeTosWindowClass, nullptr);
   class_registered_ = false;
 }
 
@@ -120,26 +115,50 @@ Win32Window::~Win32Window() {
   Destroy();
 }
 
-bool Win32Window::Create(const std::wstring& title,
-                         const Point& origin,
-                         const Size& size) {
+bool Win32Window::Create(const std::wstring& title, const Size& size) {
   Destroy();
 
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
-  const POINT target_point = {static_cast<LONG>(origin.x),
-                              static_cast<LONG>(origin.y)};
-  HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
-  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
-  double scale_factor = dpi / 96.0;
+  POINT cursor{};
+  const DWORD monitor_policy =
+      GetCursorPos(&cursor) ? MONITOR_DEFAULTTONEAREST : MONITOR_DEFAULTTOPRIMARY;
+  const HMONITOR monitor = MonitorFromPoint(cursor, monitor_policy);
+  const UINT monitor_dpi = monitor ? FlutterDesktopGetDpiForMonitor(monitor) : 0;
+  const UINT dpi = monitor_dpi ? monitor_dpi : USER_DEFAULT_SCREEN_DPI;
+  constexpr DWORD kWindowStyle = WS_OVERLAPPEDWINDOW;
 
-  HWND window = CreateWindow(
-      window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
-      nullptr, nullptr, GetModuleHandle(nullptr), this);
+  int x = CW_USEDEFAULT;
+  int y = CW_USEDEFAULT;
+  int width = MulDiv(size.width, dpi, USER_DEFAULT_SCREEN_DPI);
+  int height = MulDiv(size.height, dpi, USER_DEFAULT_SCREEN_DPI);
+  MONITORINFO monitor_info{};
+  monitor_info.cbSize = sizeof(monitor_info);
+  if (monitor && GetMonitorInfo(monitor, &monitor_info)) {
+    // Work-area coordinates are already in physical pixels, including on
+    // monitors to the left or above the primary display.
+    const RECT& work = monitor_info.rcWork;
+    const int available_width = work.right - work.left;
+    const int available_height = work.bottom - work.top;
+    if (available_width > 0 && available_height > 0) {
+      const RECT minimum = MinimumWindowBounds(dpi, kWindowStyle, false, 0);
+      const int margin = MulDiv(24, dpi, USER_DEFAULT_SCREEN_DPI);
+      const auto fit = [margin](int preferred, int min_size, int available) {
+        const int room_with_margin = (std::max)(min_size, available - 2 * margin);
+        return (std::min)(available,
+                          std::clamp(preferred, min_size, room_with_margin));
+      };
+      width = fit(width, minimum.right - minimum.left, available_width);
+      height = fit(height, minimum.bottom - minimum.top, available_height);
+      x = work.left + (available_width - width) / 2;
+      y = work.top + (available_height - height) / 2;
+    }
+  }
 
+  HWND window =
+      CreateWindow(window_class, title.c_str(), kWindowStyle, x, y, width, height,
+                   nullptr, nullptr, GetModuleHandle(nullptr), this);
   if (!window) {
     return false;
   }
@@ -147,6 +166,20 @@ bool Win32Window::Create(const std::wstring& title,
   UpdateTheme(window);
 
   return OnCreate();
+}
+
+RECT Win32Window::MinimumWindowBounds(UINT dpi,
+                                      DWORD style,
+                                      bool has_menu,
+                                      DWORD ex_style) {
+  constexpr int kMinClientWidth = 800;
+  constexpr int kMinClientHeight = 560;
+  const RECT client{0, 0, MulDiv(kMinClientWidth, dpi, USER_DEFAULT_SCREEN_DPI),
+                    MulDiv(kMinClientHeight, dpi, USER_DEFAULT_SCREEN_DPI)};
+  RECT bounds = client;
+  return AdjustWindowRectExForDpi(&bounds, style, has_menu, ex_style, dpi)
+             ? bounds
+             : client;
 }
 
 bool Win32Window::Show() {

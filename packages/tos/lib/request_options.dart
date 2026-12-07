@@ -55,6 +55,7 @@ class TosRequestOptions {
     this.onUpload,
     this.onDownload,
     this.retry = true,
+    this.maxRetries,
   });
 
   final TosCancellation? cancellation;
@@ -63,6 +64,9 @@ class TosRequestOptions {
   final void Function(int bytes, int? total)? onUpload;
   final void Function(int bytes)? onDownload;
   final bool retry;
+
+  /// Overrides the client's retry count for eligible requests.
+  final int? maxRetries;
 
   Stream<List<int>> _upload(Stream<List<int>> stream, int length) async* {
     cancellation?.throwIfCancelled();

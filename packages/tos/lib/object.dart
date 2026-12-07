@@ -3,6 +3,10 @@ part of 'tos.dart';
 mixin _ObjectApi {
   Future<CopyObjectOutput> copyObject(CopyObjectInput input);
 
+  Future<RenameObjectOutput> renameObject(RenameObjectInput input);
+
+  Future<GetObjectTaggingOutput> getObjectTagging(GetObjectTaggingInput input);
+
   Future<DeleteObjectOutput> deleteObject(DeleteObjectInput input);
 
   Future<DeleteMultiObjectsOutput> deleteMultiObjects(
@@ -49,6 +53,7 @@ class CopyObjectInput
   int trafficLimit = 0;
   bool forbidOverwrite = false;
   String ifMatch = '';
+  String ifNoneMatch = '';
   String tagging = '';
   TaggingDirectiveType? taggingDirective;
   int objectExpires = -1;
@@ -94,6 +99,7 @@ class CopyObjectInput
       req.header[headerForbidOverwrite] = forbidOverwrite.toString();
     }
     _mapInsert(req.header, headerXIfMatch, ifMatch);
+    _mapInsert(req.header, headerIfNoneMatch, ifNoneMatch);
     if (tagging.isNotEmpty) {
       if (taggingDirective != null) {
         req.header[headerTaggingDirective] =
@@ -150,6 +156,69 @@ class CopyObjectOutput with RequestInfo, _OutputParser {
     serverSideEncryptionKeyId =
         response.headers.value(headerServerSideEncryptionKmsKeyId) ?? '';
   }
+}
+
+class GetObjectTaggingInput with _BucketAndKeyInput, _InputTranslator {
+  final String versionId;
+
+  GetObjectTaggingInput(String bucket, String key, [this.versionId = '']) {
+    this.bucket = bucket;
+    this.key = key;
+  }
+
+  @override
+  _HttpRequest _trans() {
+    final request = _HttpRequest.withBucketAndKey(bucket, key);
+    request.operation = 'GetObjectTagging';
+    request.method = HttpMethod.httpMethodGet;
+    request.query['tagging'] = '';
+    _mapInsert(request.query, queryVersionId, versionId);
+    return request;
+  }
+}
+
+class GetObjectTaggingOutput with RequestInfo, _OutputParser {
+  final tags = <String, String>{};
+
+  @override
+  Future<void> _parse(
+      _HttpRequest req, HttpClientResponse response, Map<String, String> meta) async {
+    final result = jsonDecode(await req.readText(response)) as Map<String, dynamic>;
+    final items = result['TagSet']?['Tags'] as List<dynamic>? ?? const [];
+    for (final tag in items) {
+      tags[tag['Key'] as String] = tag['Value'] as String;
+    }
+  }
+}
+
+class RenameObjectInput with _BucketAndKeyInput, _InputTranslator {
+  final String destinationKey;
+  bool forbidOverwrite = true;
+
+  RenameObjectInput(String bucket, String key, this.destinationKey) {
+    this.bucket = bucket;
+    this.key = key;
+  }
+
+  @override
+  _HttpRequest _trans() {
+    if (destinationKey.isEmpty || destinationKey == key) {
+      throw TosClientException.withMessage('invalid rename destination');
+    }
+    final request = _HttpRequest.withBucketAndKey(bucket, key);
+    request.operation = 'RenameObject';
+    request.method = HttpMethod.httpMethodPut;
+    request.query['rename'] = '';
+    request.query['name'] = destinationKey;
+    request.header[headerForbidOverwrite] = forbidOverwrite.toString();
+    return request;
+  }
+}
+
+class RenameObjectOutput with RequestInfo, _OutputParser {
+  @override
+  Future<void> _parse(
+      _HttpRequest req, HttpClientResponse response, Map<String, String> meta) async {}
 }
 
 class DeleteObjectInput with _BucketAndKeyInput, _InputTranslator {

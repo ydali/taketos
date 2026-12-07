@@ -23,12 +23,36 @@ class TosClientException extends TosException {
   }
 }
 
+enum TosSigningComponent {
+  timestamp,
+  scope,
+  method,
+  path,
+  query,
+  headers,
+  signedHeaders,
+  payload,
+}
+
+class TosSignatureComparison {
+  const TosSignatureComparison({
+    this.requestMatches,
+    this.signatureMatches,
+    this.differences = const [],
+  });
+
+  final bool? requestMatches;
+  final bool? signatureMatches;
+  final List<TosSigningComponent> differences;
+}
+
 class TosServerException extends TosException with RequestInfo {
   String code = '';
   String hostId = '';
   String resource = '';
   String ec = '';
   String key = '';
+  TosSignatureComparison? signatureComparison;
 
   TosServerException(this.code, [this.ec = '']);
 

@@ -1,8 +1,16 @@
+param([string]$FlutterSdk)
+
 $ErrorActionPreference = 'Stop'
+$flutterExecutable = if ($FlutterSdk) {
+    (Resolve-Path -LiteralPath (Join-Path $FlutterSdk 'bin\flutter.bat')).Path
+} else {
+    (Get-Command flutter.bat -CommandType Application).Source
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location (Join-Path $root 'apps\taketos_desktop')
 try {
-    flutter build windows --release --target-platform windows-x64
+    & $flutterExecutable build windows --release
     if ($LASTEXITCODE -ne 0) {
         throw "Flutter Windows build failed ($LASTEXITCODE)"
     }

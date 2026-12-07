@@ -14,7 +14,8 @@ class _TosClientImpl extends TosClient {
     checkBucketAndKey(input, ch);
     final options = input.options;
     final cancellation = options?.cancellation;
-    final maxRetries = options?.retry == false ? 0 : ch.maxRetryCount;
+    final maxRetries =
+        options?.retry == false ? 0 : options?.maxRetries ?? ch.maxRetryCount;
     int retryCount = 0;
     while (true) {
       cancellation?.throwIfCancelled();
@@ -32,10 +33,10 @@ class _TosClientImpl extends TosClient {
         );
         operation = req.operation;
         autoRecognizeContentType(req, ch);
-        signer.signHeader(req, credentialsProvider, ch);
+        final signing = signer.signHeader(req, credentialsProvider, ch);
         requestUrl = req.getRequestUrl(ch);
         response = await doRequestByClientOnce(
-            req, Uri.parse(requestUrl), retryCount, ch, options);
+            req, Uri.parse(requestUrl), retryCount, maxRetries, ch, options);
         if (response.statusCode < 300) {
           var meta = checkResponse(response, output as RequestInfo);
           await parse(output, req, response, meta);
@@ -79,7 +80,14 @@ class _TosClientImpl extends TosClient {
               'unexpected status code: ${response.statusCode}';
           newEx.hostId = result['HostId'] ?? '';
           newEx.resource = result['Resource'] ?? '';
+          if (newEx.code == 'SignatureDoesNotMatch' && signing != null) {
+            newEx.signatureComparison = signer.compareError(signing, result);
+          }
           checkResponse(response, newEx);
+          if (newEx.requestId.isEmpty && result['RequestId'] is String) {
+            newEx.requestId = result['RequestId'] as String;
+          }
+          if (newEx.ec.isEmpty) newEx.ec = response.headers.value(headerEc) ?? '';
           throw newEx;
         }
 
@@ -237,7 +245,7 @@ class _TosClientImpl extends TosClient {
   }
 
   Future<HttpClientResponse> doRequestByClientOnce(_HttpRequest req,
-      Uri requestUrl, int retryCount, _ConfigHolder ch,
+      Uri requestUrl, int retryCount, int maxRetries, _ConfigHolder ch,
       TosRequestOptions? options) async {
     HttpClientRequest? activeRequest;
     Object? abandoned;
@@ -267,7 +275,7 @@ class _TosClientImpl extends TosClient {
 
       if (retryCount > 0) {
         request.headers.add(
-            headerSdkRetryCount, 'attempt=$retryCount; max=${ch.maxRetryCount}');
+            headerSdkRetryCount, 'attempt=$retryCount; max=$maxRetries');
       }
 
       final body = req.body;
@@ -361,6 +369,20 @@ class _TosClientImpl extends TosClient {
   @override
   Future<CopyObjectOutput> copyObject(CopyObjectInput input) async {
     CopyObjectOutput output = CopyObjectOutput();
+    await doRequest(input, output);
+    return output;
+  }
+
+  @override
+  Future<GetObjectTaggingOutput> getObjectTagging(GetObjectTaggingInput input) async {
+    final output = GetObjectTaggingOutput();
+    await doRequest(input, output);
+    return output;
+  }
+
+  @override
+  Future<RenameObjectOutput> renameObject(RenameObjectInput input) async {
+    final output = RenameObjectOutput();
     await doRequest(input, output);
     return output;
   }

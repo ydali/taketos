@@ -90,6 +90,7 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "com.taketos" "\0"
+            VALUE "Comments", "Interface typeface: MiSans by Xiaomi" "\0"
             VALUE "FileDescription", "TakeTOS Desktop" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "taketos_desktop" "\0"
